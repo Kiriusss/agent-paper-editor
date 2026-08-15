@@ -1,0 +1,2 @@
+flask>=2.2
+PyMuPDF>=1.21

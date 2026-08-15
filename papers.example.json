@@ -1,0 +1,29 @@
+{
+  "port": 8791,
+  "papers": [
+    {
+      "id": "taes",
+      "name": "IEEE TAES 投稿稿",
+      "base": ".",
+      "docs": [
+        {
+          "key": "en",
+          "label": "English",
+          "pdf": "paper/TAES_paper.pdf",
+          "tex": "paper/TAES_paper.tex",
+          "compile": ["bash", "paper/scripts/compile_paper.sh", "en"]
+        },
+        {
+          "key": "zh",
+          "label": "中文",
+          "pdf": "paper/TAES_paper_zh.pdf",
+          "tex": "paper/TAES_paper_zh.tex",
+          "compile": ["bash", "paper/scripts/compile_paper.sh", "zh"]
+        }
+      ],
+      "annotations_file": "paper/scripts/annotations.json",
+      "annotations_md": "ANNOTATIONS.md",
+      "cache_file": ".paper_editor_cache.json"
+    }
+  ]
+}
