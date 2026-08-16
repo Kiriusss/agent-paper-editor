@@ -37,32 +37,10 @@ RENDER_ZOOM = 1.8
 # Project configuration
 # --------------------------------------------------------------------------
 
-def _load_paper_config() -> dict:
-    parser = argparse.ArgumentParser(description="Agent-friendly paper editor")
-    parser.add_argument("--config", default=None, help="Path to papers.json")
-    parser.add_argument("--paper", default=None, help="Paper id to serve")
-    parser.add_argument("--port", type=int, default=None, help="Override listen port")
-    args, _ = parser.parse_known_args()
-
-    config_path = Path(
-        args.config or os.environ.get("PAPER_EDITOR_CONFIG") or "papers.json"
-    ).resolve()
-    if not config_path.exists():
-        raise SystemExit(f"missing config file: {config_path}")
-
-    cfg = json.loads(config_path.read_text())
-    papers = cfg.get("papers") or []
-    if not papers:
-        raise SystemExit(f"no papers defined in {config_path}")
-
-    paper_id = args.paper or os.environ.get("PAPER_EDITOR_PAPER") or papers[0].get("id")
-    paper = next((p for p in papers if p.get("id") == paper_id), None)
-    if paper is None:
-        raise SystemExit(
-            f"unknown paper id: {paper_id} "
-            f"(available: {', '.join(p.get('id', '?') for p in papers)})"
-        )
-
+def _resolve_paper_state(config_path: Path, paper: dict) -> dict:
+    paper_id = paper.get("id")
+    if not paper_id:
+        raise SystemExit(f"paper missing id in {config_path}")
     base = Path(paper.get("base", ".")).expanduser()
     if not base.is_absolute():
         base = config_path.parent / base
@@ -91,34 +69,80 @@ def _load_paper_config() -> dict:
     cache_file = (base / Path(paper.get("cache_file", ".paper_editor_cache.json"))).resolve()
 
     return {
-        "id": paper.get("id", "paper"),
-        "name": paper.get("name", paper.get("id", "paper")),
+        "id": paper_id,
+        "name": paper.get("name", paper_id),
         "base": base,
         "docs": docs,
         "annotations_file": annot_file,
         "annotations_md": annot_md,
         "cache_file": cache_file,
-        "port": args.port or int(os.environ.get("PAPER_EDITOR_PORT", cfg.get("port", 8791))),
     }
 
 
-CFG = _load_paper_config()
-BASE = CFG["base"]
-DOCS = CFG["docs"]
-DOC_KEYS = [d["key"] for d in DOCS]
-LEFT = DOC_KEYS[0]
-RIGHT = DOC_KEYS[1] if len(DOCS) > 1 else None
-NAME = CFG["name"]
+def _load_config() -> dict:
+    parser = argparse.ArgumentParser(description="Agent-friendly paper editor")
+    parser.add_argument("--config", default=None, help="Path to papers.json")
+    parser.add_argument("--paper", default=None, help="Default paper id to serve")
+    parser.add_argument("--port", type=int, default=None, help="Override listen port")
+    args, _ = parser.parse_known_args()
+
+    config_path = Path(
+        args.config or os.environ.get("PAPER_EDITOR_CONFIG") or "papers.json"
+    ).resolve()
+    if not config_path.exists():
+        raise SystemExit(f"missing config file: {config_path}")
+
+    cfg = json.loads(config_path.read_text())
+    raw_papers = cfg.get("papers") or []
+    if not raw_papers:
+        raise SystemExit(f"no papers defined in {config_path}")
+
+    port = args.port or int(os.environ.get("PAPER_EDITOR_PORT", cfg.get("port", 8791)))
+    papers: dict[str, dict] = {}
+    for p in raw_papers:
+        st = _resolve_paper_state(config_path, p)
+        if st["id"] in papers:
+            raise SystemExit(f"duplicate paper id: {st['id']}")
+        papers[st["id"]] = st
+
+    default_id = args.paper or os.environ.get("PAPER_EDITOR_PAPER") or next(iter(papers))
+    if default_id not in papers:
+        raise SystemExit(
+            f"unknown paper id: {default_id} "
+            f"(available: {', '.join(papers.keys())})"
+        )
+    return {"papers": papers, "default": default_id, "port": port}
+
+
+CFG = _load_config()
+PAPERS = CFG["papers"]
+DEFAULT_PAPER = CFG["default"]
 PORT = CFG["port"]
 
-EN_PDF = DOCS[0]["_pdf"]
-ZH_PDF = DOCS[1]["_pdf"] if RIGHT else None
-CACHE_FILE = CFG["cache_file"]
+# Per-request current paper state. These globals are swapped atomically by
+# apply_paper() when the user selects another paper in the UI.
+CURRENT_PAPER_ID: str | None = None
+BASE: Path | None = None
+DOCS: list = []
+DOC_KEYS: list = []
+LEFT = "en"
+RIGHT: str | None = None
+NAME = ""
+EN_PDF: Path | None = None
+ZH_PDF: Path | None = None
+CACHE_FILE: Path | None = None
+DOC_LABELS: dict = {}
+DOC_PDF: dict = {}
+TEX_FILES: dict = {}
+DOC_COMPILE: dict = {}
+ANNOT_FILE: Path | None = None
+ANNOT_MD_FILE: Path | None = None
+DATA: dict = {"lines_en": [], "lines_zh": [], "match_en": [], "match_zh": [],
+             "sections_en": [], "sections_zh": [], "anchors_en": [], "anchors_zh": [],
+             "docs": {}}
+ANNOTATIONS: dict = {"items": []}
 
-DOC_LABELS = {d["key"]: d.get("label", d["key"]) for d in DOCS}
-DOC_PDF = {d["key"]: d["_pdf"] for d in DOCS}
-TEX_FILES = {d["key"]: d["_tex"] for d in DOCS if d.get("_tex")}
-DOC_COMPILE = {d["key"]: d.get("compile") or [] for d in DOCS}
+_PAPER_LOCK = threading.Lock()
 
 app = Flask(__name__)
 
@@ -631,7 +655,104 @@ def _load_data() -> dict:
     return data
 
 
-DATA = _load_data()
+def _build_data_for(st: dict) -> dict:
+    """Alignment data for one paper state (PDFs resolved from st, not globals)."""
+    en_pdf = st["docs"][0]["_pdf"]
+    zh_pdf = st["docs"][1]["_pdf"] if len(st["docs"]) > 1 else None
+    en = fitz.open(en_pdf)
+    if zh_pdf is None:
+        try:
+            pge = en[0].rect
+            data = _single_doc_data(en)
+            data["docs"] = {"en": {"pages": en.page_count, "w": pge.width, "h": pge.height}}
+            data["mtime"] = en_pdf.stat().st_mtime
+            return data
+        finally:
+            en.close()
+    zh = fitz.open(zh_pdf)
+    try:
+        pge = en[0].rect
+        pgz = zh[0].rect
+        try:
+            data = _build_alignment_data(en, zh)
+        except RuntimeError:
+            data = _fallback_dual_data(en, zh)
+        data["docs"] = {
+            "en": {"pages": en.page_count, "w": pge.width, "h": pge.height},
+            "zh": {"pages": zh.page_count, "w": pgz.width, "h": pgz.height},
+        }
+        data["mtime"] = max(en_pdf.stat().st_mtime, zh_pdf.stat().st_mtime)
+        return data
+    finally:
+        en.close()
+        zh.close()
+
+
+def _load_data_for(st: dict) -> dict:
+    cache_file = st["cache_file"]
+    en_pdf = st["docs"][0]["_pdf"]
+    zh_pdf = st["docs"][1]["_pdf"] if len(st["docs"]) > 1 else None
+    mtime = en_pdf.stat().st_mtime if zh_pdf is None else max(
+        en_pdf.stat().st_mtime, zh_pdf.stat().st_mtime)
+    if cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text())
+            if cached.get("mtime") == mtime:
+                return cached
+        except Exception:
+            pass
+    t0 = time.time()
+    data = _build_data_for(st)
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(data, ensure_ascii=False))
+    print(f"[viewer] alignment rebuilt in {time.time()-t0:.2f}s for {st['id']} "
+          f"(en {len(data['lines_en'])} lines, zh {len(data['lines_zh'])} lines)")
+    return data
+
+
+def _load_annotations_for(st: dict) -> dict:
+    path = st["annotations_file"]
+    if path.exists():
+        try:
+            return json.loads(path.read_text())
+        except Exception:
+            pass
+    return {"items": []}
+
+
+def apply_paper(paper_id: str) -> str:
+    """Atomically swap every per-paper global to the selected paper."""
+    global CURRENT_PAPER_ID, BASE, DOCS, DOC_KEYS, LEFT, RIGHT, NAME, EN_PDF, ZH_PDF, \
+        CACHE_FILE, DOC_LABELS, DOC_PDF, TEX_FILES, DOC_COMPILE, ANNOT_FILE, \
+        ANNOT_MD_FILE, DATA, ANNOTATIONS, _img_gen
+    st = PAPERS.get(paper_id)
+    if st is None:
+        raise KeyError(paper_id)
+    # Build before swapping so a broken paper leaves the current one intact.
+    new_data = _load_data_for(st)
+    new_ann = _load_annotations_for(st)
+    with _PAPER_LOCK:
+        CURRENT_PAPER_ID = paper_id
+        BASE = st["base"]
+        DOCS = st["docs"]
+        DOC_KEYS = [d["key"] for d in DOCS]
+        LEFT = DOC_KEYS[0]
+        RIGHT = DOC_KEYS[1] if len(DOCS) > 1 else None
+        NAME = st["name"]
+        EN_PDF = DOCS[0]["_pdf"]
+        ZH_PDF = DOCS[1]["_pdf"] if RIGHT else None
+        CACHE_FILE = st["cache_file"]
+        DOC_LABELS = {d["key"]: d.get("label", d["key"]) for d in DOCS}
+        DOC_PDF = {d["key"]: d["_pdf"] for d in DOCS}
+        TEX_FILES = {d["key"]: d["_tex"] for d in DOCS if d.get("_tex")}
+        DOC_COMPILE = {d["key"]: d.get("compile") or [] for d in DOCS}
+        ANNOT_FILE = st["annotations_file"]
+        ANNOT_MD_FILE = st["annotations_md"]
+        DATA = new_data
+        ANNOTATIONS = new_ann
+        _img_cache.clear()
+        _img_gen += 1
+    return NAME
 
 
 # --------------------------------------------------------------------------
@@ -658,9 +779,6 @@ def api_reload():
 # --------------------------------------------------------------------------
 # Annotations, source editing, and recompilation
 # --------------------------------------------------------------------------
-
-ANNOT_FILE = CFG["annotations_file"]
-ANNOT_MD_FILE = CFG["annotations_md"]
 
 _annot_lock = threading.Lock()
 
@@ -701,9 +819,6 @@ def _save_annotations(data: dict):
         ANNOT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
         if ANNOT_MD_FILE:
             ANNOT_MD_FILE.write_text(_annotations_markdown(data), encoding="utf-8")
-
-
-ANNOTATIONS = _load_annotations()
 
 
 def _snapshot(lang, idx):
@@ -924,8 +1039,43 @@ def _evict_img_cache():
         total -= sz
 
 
+@app.route("/api/papers")
+def api_papers():
+    items = []
+    for st in PAPERS.values():
+        items.append({
+            "id": st["id"],
+            "name": st["name"],
+            "tex": {d["key"]: bool(d.get("_tex")) for d in st["docs"]},
+            "compile": any(d.get("compile") for d in st["docs"]),
+        })
+    return jsonify({"current": CURRENT_PAPER_ID, "items": items})
+
+
+@app.route("/api/paper", methods=["POST"])
+def api_switch_paper():
+    body = request.get_json(silent=True) or {}
+    pid = str(body.get("id", ""))
+    if pid not in PAPERS:
+        return jsonify({"error": f"unknown paper: {pid}"}), 400
+    try:
+        name = apply_paper(pid)
+    except Exception as exc:  # pragma: no cover
+        return jsonify({"error": f"failed to load paper {pid}: {exc}"}), 500
+    return jsonify({"ok": True, "id": pid, "name": name})
+
+
 @app.route("/")
 def index():
+    requested = request.args.get("paper") or CURRENT_PAPER_ID
+    if requested in PAPERS and requested != CURRENT_PAPER_ID:
+        try:
+            apply_paper(requested)
+        except Exception as exc:
+            return f"failed to load paper {requested}: {exc}", 500
+    elif requested not in PAPERS:
+        return f"unknown paper: {requested}", 400
+
     html = INDEX_HTML
     right_label = DOC_LABELS[RIGHT] if RIGHT else ""
     right_pdf = DOC_PDF[RIGHT].name if RIGHT else ""
@@ -936,7 +1086,9 @@ def index():
         "labels": DOC_LABELS,
         "tex_names": {k: v.name for k, v in TEX_FILES.items()},
         "pdf_names": {k: v.name for k, v in DOC_PDF.items()},
+        "has_compile": any(DOC_COMPILE.values()),
     }
+    papers_list = [{"id": st["id"], "name": st["name"]} for st in PAPERS.values()]
     replacements = {
         "<title>TAES 中英对照阅读器</title>": f"<title>{NAME} · Agent Paper Editor</title>",
         "<h1>TAES 中英对照</h1>": f"<h1>{NAME}</h1>",
@@ -945,8 +1097,12 @@ def index():
         "英文 TAES_paper.tex": f"{DOC_LABELS[LEFT]} {TEX_FILES[LEFT].name}" if TEX_FILES.get(LEFT) else f"{DOC_LABELS[LEFT]} (no tex)",
         "中文 TAES_paper_zh.tex": f"{DOC_LABELS[RIGHT]} {right_tex}" if RIGHT and TEX_FILES.get(RIGHT) else (f"{DOC_LABELS[RIGHT]} (no tex)" if RIGHT else "(no tex)"),
         "预览 — TAES_paper.pdf": f"预览 — {DOC_PDF[LEFT].name}",
-        "let DOC = null;": "let DOC = null;\nconst DOC_META = "
-        + json.dumps(doc_meta, ensure_ascii=False) + ";",
+        "let DOC = null;": (
+            "let DOC = null;\n"
+            "const PAPER_ID = " + json.dumps(CURRENT_PAPER_ID) + ";\n"
+            "const PAPERS_LIST = " + json.dumps(papers_list, ensure_ascii=False) + ";\n"
+            "const DOC_META = " + json.dumps(doc_meta, ensure_ascii=False) + ";"
+        ),
     }
     for old, new in replacements.items():
         html = html.replace(old, new)
@@ -1036,6 +1192,9 @@ button.primary { background:var(--accent); color:#fff; border-color:var(--accent
 <body>
 <header>
   <h1>TAES 中英对照</h1>
+  <label>论文
+    <select id="papersel"></select>
+  </label>
   <label>章节
     <select id="secsel"><option value="">— 全部 —</option></select>
   </label>
@@ -1122,22 +1281,66 @@ async function boot() {
   DOC = await api('/api/data');
   buildPages(DOC_META.left);
   if (DOC_META.right) buildPages(DOC_META.right);
+  buildPaperSelect();
   applyLayout();
   buildSections();
   bindEvents();
   renderAnnList();
 }
 
-function applyLayout() {
-  if (DOC_META.right) return;
-  const leftPane = document.getElementById('pane-' + DOC_META.left);
-  if (leftPane) leftPane.style.flex = '1 1 100%';
-  ['ed-compile-zh', 'ed-compile-all'].forEach(id => {
-    const b = document.getElementById(id);
-    if (b) b.style.display = 'none';
+function buildPaperSelect() {
+  const sel = document.getElementById('papersel');
+  if (!sel || !PAPERS_LIST) return;
+  PAPERS_LIST.forEach(p => {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = p.name;
+    if (p.id === PAPER_ID) o.selected = true;
+    sel.appendChild(o);
   });
-  const zhTab = document.querySelector('#editor .tab[data-tab="zh"]');
-  if (zhTab) zhTab.style.display = 'none';
+  sel.addEventListener('change', async () => {
+    if (sel.value === PAPER_ID) return;
+    try {
+      const r = await fetch('/api/paper', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: sel.value })
+      });
+      const j = await r.json();
+      if (!r.ok) { alert(j.error || '切换失败'); return; }
+    } catch (err) { alert(String(err)); return; }
+    location.href = '/?paper=' + encodeURIComponent(sel.value);
+  });
+}
+
+function applyLayout() {
+  const hasTex = DOC_META.tex_names || {};
+  if (!DOC_META.right) {
+    const leftPane = document.getElementById('pane-' + DOC_META.left);
+    if (leftPane) leftPane.style.flex = '1 1 100%';
+  }
+  // hide editor tabs without a TeX source
+  ['en', 'zh'].forEach(k => {
+    if (hasTex[k]) return;
+    const t = document.querySelector('#editor .tab[data-tab="' + k + '"]');
+    if (t) t.style.display = 'none';
+  });
+  if (!DOC_META.right) {
+    const zhTab = document.querySelector('#editor .tab[data-tab="zh"]');
+    if (zhTab) zhTab.style.display = 'none';
+  }
+  // hide compile controls when this paper has no compile commands
+  if (!DOC_META.has_compile) {
+    ['ed-compile-en', 'ed-compile-zh', 'ed-compile-all'].forEach(id => {
+      const b = document.getElementById(id);
+      if (b) b.style.display = 'none';
+    });
+    const auto = document.getElementById('ed-auto');
+    if (auto && auto.closest('label')) auto.closest('label').style.display = 'none';
+  }
+  // default editor tab: first doc that has a TeX source
+  if (!hasTex[edTab] && hasTex['zh']) edTab = 'zh';
+  else if (!hasTex[edTab] && hasTex['en']) edTab = 'en';
 }
 
 function pageZoom(lang) {
@@ -1593,10 +1796,15 @@ boot();
 
 """
 
+# Apply the default paper once at import so every route has globals populated.
+apply_paper(DEFAULT_PAPER)
+
+
 if __name__ == "__main__":
     print(f"[paper-editor] {NAME} on http://0.0.0.0:{PORT}")
     print(f"[paper-editor] base={BASE}")
     for d in DOCS:
         print(f"[paper-editor]   {d['key']}: pdf={d['_pdf'].name} "
               f"tex={d['_tex'].name if d['_tex'] else '-'}")
+    print(f"[paper-editor] papers: {', '.join(PAPERS.keys())}")
     app.run(host="0.0.0.0", port=PORT, threaded=True)
